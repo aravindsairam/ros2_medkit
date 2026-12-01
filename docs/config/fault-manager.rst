@@ -57,7 +57,7 @@ rejects a statement. Every write is one transaction: a refused write changes not
 - A service that has an error field answers ``success=false`` and ``Fault storage unavailable:``
   with the reason. A read that fails is answered this way too, never as "not found" or as an
   empty result. ``ReportFault`` answers ``accepted=false``, and the fault reporter does not send
-  that report again.
+  that report again. ``DeleteRosbag`` also sets ``error_code`` to ``storage_unavailable``.
 - ``ListFaults`` has no error field and answers with an empty list, so its client cannot tell a
   refused request from an empty store.
 - ``ClearFault`` reads the fault before it clears it, so a failed read clears nothing. When a
@@ -77,7 +77,8 @@ rejects a statement. Every write is one transaction: a refused write changes not
   server refuses the schema, or the audit log cannot be opened or its chain head cannot be read. A
   PostgreSQL server that cannot be reached does not stop it: the node starts without storage, see
   `PostgreSQL Storage`_.
-- With ``audit_log.fail_closed`` set, a failed audit append still ends the process.
+- With ``audit_log.fail_closed`` set, a failed audit append still ends the process. The one
+  exception is the event of ``DeleteRosbag``: that delete is refused, and nothing is deleted.
 
 PostgreSQL Storage
 ~~~~~~~~~~~~~~~~~~
@@ -1366,7 +1367,9 @@ by default: with it off there is no table, no file and no write cost.
    * - ``audit_log.transitions``
      - ``"all"``
      - Which transitions are recorded: ``all`` (occurred, confirmed, healed, cleared) or
-       ``confirmed_only``. Any other value falls back to ``all`` with a warning.
+       ``confirmed_only``. Any other value falls back to ``all`` with a warning. Both modes
+       also record ``rosbag_deleted``: one event per linked fault when a client deletes a
+       recording (see :ref:`rest-rosbag-delete`), with the fault's status at the delete.
    * - ``audit_log.retention_max_records``
      - ``0``
      - Seal and prune the oldest segment once the log passes this many records.
@@ -1385,7 +1388,9 @@ by default: with it off there is no table, no file and no write cost.
        actions that follow it (``on_healed``, ``on_cleared``; for the symptom also
        the root cause's ``on_cleared``): the stored recordings stay until a space
        limit or a later status change removes them, and a recording stored after
-       the failed append follows the fault's status like any store.
+       the failed append follows the fault's status like any store. A client
+       delete of a recording whose ``rosbag_deleted`` events cannot be appended
+       is refused (``503``) and deletes nothing.
    * - ``audit_log.database_path``
      - ``""``
      - Where the audit database lives. Empty puts it beside the fault database,
