@@ -28,14 +28,16 @@ class RosCaptureHooks : public core::CaptureHooks {
  public:
   using CaptureFn = std::function<core::CaptureResult(const std::string &)>;
   using CodeFn = std::function<void(const std::string &)>;
+  using HealFn = std::function<bool(const std::string &)>;
 
   RosCaptureHooks(CaptureFn capture_now, CodeFn on_prefailed, CodeFn on_cleared, CodeFn on_confirmed,
-                  CodeFn on_confirm_candidate)
+                  CodeFn on_confirm_candidate, HealFn on_healed)
     : capture_now_(std::move(capture_now))
     , on_prefailed_(std::move(on_prefailed))
     , on_cleared_(std::move(on_cleared))
     , on_confirmed_(std::move(on_confirmed))
-    , on_confirm_candidate_(std::move(on_confirm_candidate)) {
+    , on_confirm_candidate_(std::move(on_confirm_candidate))
+    , on_healed_(std::move(on_healed)) {
   }
 
   core::CaptureResult capture_now(const std::string & code) override {
@@ -53,6 +55,9 @@ class RosCaptureHooks : public core::CaptureHooks {
   void on_confirm_candidate(const std::string & code) override {
     on_confirm_candidate_(code);
   }
+  bool on_healed(const std::string & code) override {
+    return on_healed_(code);
+  }
 
  private:
   CaptureFn capture_now_;
@@ -60,6 +65,7 @@ class RosCaptureHooks : public core::CaptureHooks {
   CodeFn on_cleared_;
   CodeFn on_confirmed_;
   CodeFn on_confirm_candidate_;
+  HealFn on_healed_;
 };
 
 }  // namespace ros2_medkit_fault_manager::ros2

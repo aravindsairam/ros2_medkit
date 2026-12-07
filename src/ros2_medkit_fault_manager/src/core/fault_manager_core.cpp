@@ -464,6 +464,10 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
       hooks_.on_confirmed(report.fault_code);
       capture_on_confirm(report.fault_code);
     }
+    // A heal that deletes the recordings lifts the cooldown as a clear does, or the next episode records nothing.
+    if (just_healed && hooks_.on_healed(report.fault_code)) {
+      last_capture_times_.erase(report.fault_code);
+    }
 
     // PREFAILED starts the lazy_start rosbag capture
     bool just_prefailed = (is_new && fault_after->status == fd::fault_status::kPrefailed) ||
