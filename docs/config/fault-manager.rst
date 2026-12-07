@@ -654,7 +654,8 @@ Capture continuous rosbag recordings around fault events.
      - ``""``
      - Directory the bag files are written to. Empty falls back to the system
        temporary directory, which on most systems is cleared on reboot - set
-       this if the bags have to survive one.
+       this if the bags have to survive one. With it empty, the next start
+       removes the rows of the recordings a reboot deleted.
    * - ``rosbag.qos_match``
      - ``true``
      - Subscribe with each topic's publisher-offered QoS for faithful capture
@@ -791,6 +792,75 @@ runs again on the next capture.
 A post-fault-only bag on a quiet or heavily filtered system can contain zero
 messages. It still finalises normally on both ``mcap`` and ``sqlite3``, is listed
 by the bulk-data endpoints and can be downloaded; only its payload is empty.
+
+**Recordings whose directory is gone.** At startup, before it serves requests and also with rosbag
+capture off, the fault manager reads every rosbag row and the saved store id once, and looks for the
+directory of each recording. With rosbag capture off, ``storage_path`` is not declared and the check
+reads it from the parameter overrides.
+
+**The store marker.** A set ``storage_path`` holds an empty file ``.ros2_medkit_rosbag_store.<id>``,
+and the fault database saves the same id (table ``rosbag_store``, in SQLite and in PostgreSQL). The
+marker tells the disk the rows were written to from anything else at that path, for example the bare
+mount point of a disk that is not mounted. When the storage is available without its marker (an empty
+store, or a store from before the marker), the fault manager creates the marker and then saves the
+id: at the start when the storage path exists, otherwise when the first recording is stored, since
+only a recording creates the path. It never creates the marker while the storage is unavailable.
+An empty ``storage_path`` writes to the system temp directory, which a reboot usually empties: it
+gets no marker, and a start removes the rows of every recording whose directory is gone there. A ``storage_path`` set to the temp directory itself (for example ``/tmp``)
+is a set path: after a reboot that emptied it, the start finds no marker and reports the storage
+unavailable.
+
+**Available or unavailable.** With an empty ``storage_path`` or no rows, the storage is available.
+With a saved id, it is available only when the marker of that id exists; a recorded directory found
+at the path does not count. A store from before the marker (rows, no saved id) is available when at
+least one recorded directory exists. An available start removes the rows of every recording whose
+directory is gone. An unavailable one removes nothing: one ERROR names ``storage_path``, the reason
+(the marker named with the store id is missing, the path holds the marker of another store, the marker
+cannot be looked up, or for a store from before the marker no recorded directory exists) and the
+number of rows, and the fault manager reports the fault ``ROSBAG_STORAGE_UNAVAILABLE`` (severity
+``CRITICAL``, source the fault manager node, description the text of the ERROR before its advice).
+That fault starts no capture. When the rows or the store id cannot be read at startup (a PostgreSQL
+server that cannot be reached), one WARN is logged and the check waits for the storage: until it
+runs, no rule removes a recording and ``GetRosbag`` and ``ListRosbags`` keep the rows of the
+directories they do not find. The check runs once the storage answers, at the next own-fault pass
+(every second) or the next ``GetRosbag`` or ``ListRosbags`` call, and then decides as at startup,
+from the rows stored before the fault manager started: a recording made while the check waits is
+left out, so it never counts as finding the store.
+With rosbag capture off, a ``storage_path`` override of another type than a string stops the start
+with exit code 1, as the declaration does with capture on. A lookup that fails (no
+permission, an I/O error, a symbolic link loop) finds nothing and proves nothing: such a recording is
+not removed and, while the storage is unavailable, is kept like the recordings that are gone; a
+marker that cannot be looked up makes the storage unavailable. ``GetRosbag`` answers that the file
+cannot be looked up, and ``ListRosbags`` leaves it out with one WARN per call.
+
+After startup, ``GetRosbag`` and ``ListRosbags`` remove the rows of a recording whose directory is
+gone when they meet it. While the storage is unavailable they keep those rows: ``ListRosbags`` leaves
+them out of the list and ``GetRosbag`` answers that the file is not on disk. To recover, mount the
+disk. The first ``GetRosbag`` or ``ListRosbags`` call that finds the marker of the store id clears the
+fault; for a store from before the marker, the first call that finds the directory of a recording the
+start did not find clears it and creates the marker. A clear that the database refuses fails that call,
+and the fault manager retries the clear on a one-second timer until it succeeds. Rows that this call
+found missing stay until a later call removes them. A start that finds the storage available clears
+the fault too. Clearing the fault by hand keeps the rows.
+
+**A replaced disk.** A new disk has no marker, and a disk of another store has that store's marker,
+so the storage stays unavailable and the rows of the old disk stay. To take the disk, create the
+empty marker file the ERROR and the fault description name in ``storage_path``, for example
+``touch <storage_path>/.ros2_medkit_rosbag_store.<id>``. The next ``GetRosbag`` or ``ListRosbags`` call,
+or the next start, finds the storage available; the rows of the recordings that were on the old disk
+are removed as their directories are found missing.
+
+While the storage is unavailable, the recordings it could not find are kept by every rule: the
+startup reclassification, a clear, a heal, the cap (``max_bags`` and ``keep_first`` count only the
+other recordings), the quota eviction, the age limits and the free-space floor skip them; in the
+eviction order, ``keep_first`` ranks the first of the other recordings. They still
+count toward ``max_total_storage_mb``: when only they keep the storage over it, the new recording is
+kept and a WARN names the bytes they take. Recording goes on: a new recording is
+written to the storage path as it is, listed and served, and managed by the rules as usual. The floor
+then measures the filesystem the new recordings are written to, not the disk that is not mounted.
+A new recording never ends the unavailable state, also not at the next start: it does not carry the
+marker. A directory that no row names is not removed. With no rows the storage counts as available,
+so a disk that is not mounted while no recording is stored is not detected.
 
 **What a closed recording contains.** The recording directory holds the storage
 files rosbag2 wrote, its ``metadata.yaml``, and a ``manifest.json`` the fault

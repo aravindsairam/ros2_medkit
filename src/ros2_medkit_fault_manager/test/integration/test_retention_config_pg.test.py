@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """
-The retention configuration fault against a PostgreSQL server that is unreachable at start.
+Own faults and the startup storage check against a PostgreSQL server unreachable at start.
 
 A TCP proxy owned by the test sits between the fault manager and the server and refuses
 connections until the test opens it. ROS2_MEDKIT_TEST_PG_CONN names the server, as
@@ -23,6 +23,7 @@ connections until the test opens it. ROS2_MEDKIT_TEST_PG_CONN names the server, 
 
 import os
 import pathlib
+import shutil
 import socket
 import sys
 import threading
@@ -37,7 +38,10 @@ import psycopg2
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from rosbag_fm_harness import poll, RetentionCase  # noqa: E402
+from rosbag_fm_harness import (  # noqa: E402
+    poll, RetentionCase, STORAGE_CHECK, STORAGE_CHECK_SKIPPED, STORAGE_CODE, STORE_MARKER_PREFIX,
+    STORE_MARKER_STATE, store_markers,
+)
 import yaml  # noqa: E402
 
 OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
@@ -132,6 +136,7 @@ class TestRetentionConfigPostgres(RetentionCase):
         self.addCleanup(self.proxy.refuse_connections)
         netloc = f'{parts.username}:{parts.password}@127.0.0.1:{self.proxy.port}'
         self.url = urllib.parse.urlunsplit(parts._replace(netloc=netloc, path='/' + self.database))
+        self.direct_url = urllib.parse.urlunsplit(parts._replace(path='/' + self.database))
 
     @staticmethod
     def _admin(url, statement):
@@ -145,6 +150,16 @@ class TestRetentionConfigPostgres(RetentionCase):
 
     def storage_params(self):
         return {'storage_type': 'postgres', 'database_url': self.url}
+
+    def stored_rows(self):
+        """Return (fault_code, file_path) of every rosbag row, read past the proxy."""
+        conn = psycopg2.connect(self.direct_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT fault_code, file_path FROM rosbag_files ORDER BY id')
+                return cur.fetchall()
+        finally:
+            conn.close()
 
     def write_params(self, retention):
         path = os.path.join(os.path.dirname(self.db), 'retention.yaml')
@@ -188,3 +203,104 @@ class TestRetentionConfigPostgres(RetentionCase):
             self.wait_first_attempt_refused(fm)
             self.proxy.accept_connections()
             self.wait_own_status('CLEARED')
+
+    def test_storage_check_skipped_while_the_server_is_unreachable(self):
+        self.proxy.accept_connections()
+        with self.fm_run() as fm:
+            gone = self.record(fm, 'GONE', 0.25)
+            kept = self.record(fm, 'KEPT', 0.25)
+        shutil.rmtree(gone)
+        rows = self.stored_rows()
+        self.assertEqual(sorted(rows), [('GONE', gone), ('KEPT', kept)])
+        self.proxy.refuse_connections()
+        with self.fm_run() as fm:
+            # The check logs before the node logs that it started.
+            self.assertEqual(fm.count_lines(STORAGE_CHECK_SKIPPED), 1, fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(STORAGE_CHECK), 0, fm.output()[-3000:])
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+            self.proxy.accept_connections()
+            listings = []
+
+            def listed():
+                listings[:] = [self.client.list_rosbags(all_recordings=True)]
+                return listings[0].success
+            self.assertTrue(poll(listed, interval=0.5), listings[0].error_message)
+            # The check runs once the server answers and removes the rows of the missing recording.
+            self.assertEqual(list(listings[0].recording_ids), [os.path.basename(kept)])
+            self.assertEqual(self.stored_rows(), [('KEPT', kept)])
+            codes = [fault.fault_code for fault in self.client.list_faults(ALL_STATUSES)]
+            self.assertIn('KEPT', codes)
+            self.assertNotIn(STORAGE_CODE, codes)
+            self.assertEqual(fm.count_lines(r'\[ERROR\]'), 0, fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(STORAGE_CHECK), 1, fm.output()[-3000:])
+
+    def list_once_the_server_answers(self):
+        """Poll ListRosbags of every recording until it succeeds; return the recording ids."""
+        listings = []
+
+        def listed():
+            listings[:] = [self.client.list_rosbags(all_recordings=True)]
+            return listings[0].success
+        self.assertTrue(poll(listed, interval=0.5), listings[0].error_message)
+        return list(listings[0].recording_ids)
+
+    def test_unmounted_disk_kept_when_the_server_answers_late(self):
+        self.proxy.accept_connections()
+        with self.fm_run() as fm:
+            first = self.record(fm, 'FIRST', 0.25)
+            second = self.record(fm, 'SECOND', 0.25)
+        rows = self.stored_rows()
+        self.unmount()
+        self.proxy.refuse_connections()
+        with self.fm_run() as fm:
+            self.assertEqual(fm.count_lines(STORAGE_CHECK_SKIPPED), 1, fm.output()[-3000:])
+            self.proxy.accept_connections()
+            # Until the check has run, a missing directory keeps its rows.
+            self.assertEqual(self.list_once_the_server_answers(), [])
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+            check = fm.wait_line(STORAGE_CHECK)
+            self.assertIsNotNone(check, fm.output()[-3000:])
+            self.assertEqual((check.group(1), check.group(4)), ('2', 'false'), check.string)
+            self.assertEqual(fm.wait_line(STORE_MARKER_STATE).group(1), 'missing')
+            self.wait_storage_fault('CONFIRMED')
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+            self.mount()
+            self.assertEqual(sorted(self.list_once_the_server_answers()),
+                             sorted(os.path.basename(path) for path in (first, second)))
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(fm.count_lines(STORAGE_CHECK), 1, fm.output()[-3000:])
+
+    def test_recording_while_the_check_is_pending_does_not_find_the_store(self):
+        self.proxy.accept_connections()
+        with self.fm_run() as fm:
+            self.record(fm, 'FIRST', 0.25)
+            self.record(fm, 'SECOND', 0.25)
+        rows = self.stored_rows()
+        # A store from before the marker: no marker and no saved id.
+        for store_id in store_markers(self.storage):
+            os.remove(os.path.join(self.storage, STORE_MARKER_PREFIX + store_id))
+        self._admin(self.direct_url, 'DELETE FROM rosbag_store')
+        self.unmount()
+        # A NULL id fails the read of the store id, which only the check does: the check stays
+        # pending while reports and recordings are stored.
+        self._admin(self.direct_url,
+                    'ALTER TABLE rosbag_store ALTER COLUMN store_id DROP NOT NULL')
+        self._admin(self.direct_url, 'INSERT INTO rosbag_store (id, store_id) VALUES (1, NULL)')
+        self.proxy.refuse_connections()
+        with self.fm_run() as fm:
+            self.assertEqual(fm.count_lines(STORAGE_CHECK_SKIPPED), 1, fm.output()[-3000:])
+            self.proxy.accept_connections()
+            self.assertTrue(poll(lambda: self.client.get_fault('FIRST').success, interval=0.5),
+                            fm.output()[-3000:])
+            # Written onto the bare mount point before the check runs.
+            fresh = self.record(fm, 'FRESH', 0.25)
+            self.assertEqual(fm.count_lines(STORAGE_CHECK), 0, fm.output()[-3000:])
+            mark = fm.mark()
+            self._admin(self.direct_url, 'DELETE FROM rosbag_store')
+            check = fm.wait_line(STORAGE_CHECK, since=mark)
+            self.assertIsNotNone(check, fm.output()[-3000:])
+            # Only the rows from before the start count: none of their directories exists.
+            self.assertEqual(check.groups(), ('2', '2', '2', 'false'), check.string)
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows + [('FRESH', fresh)]))
+            self.wait_storage_fault('CONFIRMED')
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows + [('FRESH', fresh)]))

@@ -131,6 +131,12 @@ class TestRosbagQuotaPostgres(RetentionCase):
     def test_active_ages_out(self):
         self.check_active_ages_out()
 
+    def test_unavailable_at_startup(self):
+        self.check_unavailable_at_startup()
+
+    def test_bare_mount_point_recording_is_not_the_disk(self):
+        self.check_bare_mount_point_is_not_the_disk()
+
     def test_clear_removes_the_row_and_the_directory(self):
         with self.fm_run() as fm:
             bag = self.record(fm, 'PG_A', 1)
