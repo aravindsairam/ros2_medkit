@@ -290,6 +290,51 @@ All ``FaultStorage`` public methods acquire a mutex lock to ensure thread safety
 when handling concurrent service requests. This is essential since ROS 2 service
 callbacks may execute on different threads.
 
+Storage Errors
+~~~~~~~~~~~~~~
+
+A storage backend throws when it cannot serve a call. Every write is one transaction, with the
+reads that decide it, so a refused write changes nothing. SQLite runs a write of more than one
+statement, or one that a read decides, in ``BEGIN IMMEDIATE`` ... ``COMMIT`` and rolls back on a
+throw; a call that will not write (a heal heartbeat for a fault that is not stored or is cleared,
+a confirmation pass with nothing due) takes no write lock. The SQLite schema setup and its
+migrations are one transaction too, so a startup that fails part way leaves the file as it was.
+PostgreSQL runs each method in one ``run_in_transaction``. The in-memory storage changes its state
+only in steps that cannot throw, or puts it back. A read that fails throws too: an empty result
+or ``nullopt`` means that nothing matches, never that the read failed. In SQLite,
+``SqliteStatement::step_row()`` makes every read tell ``SQLITE_DONE`` from an error. The one
+exception is the check whether a bag is still referenced: it runs after a commit, and a failed
+check keeps the bag. The audit log follows the same rule with ``Stmt::step_row()``: a failed read
+of the chain head stops the start, a failed read in the rotation counts as a rotation failure, and
+``read()``, ``record_count()`` and ``verify()`` throw instead of answering.
+
+The time-based confirmation commits in the storage first and then reads each fault back for its
+event, audit record and capture. ``FaultManagerCore`` keeps each committed code with its commit
+time in ``unannounced_confirmations_`` until that read succeeds, so a read that fails or throws
+delays the announcement to a later run of the same process. The queue lives in memory: a restart
+drops it, and those faults stay ``CONFIRMED`` with no audit record, event or capture of that
+confirmation. The audit record is written from the read with status ``CONFIRMED`` and the commit
+time. The event and the capture follow only while the confirmation holds: the read shows
+``CONFIRMED`` and ``confirmed_at_ns`` equal to the commit time. A clear, a heal or a newer
+confirmation in between changes one of the two, and the newer confirmation announced itself.
+The startup reclassification of HEALED faults reads them before its commit and writes each audit
+record from that read, with status CLEARED: a read that fails stops the start before anything is
+committed, and a committed reclassification needs no later read. ``clear_locked`` follows the same
+rule: it reads the fault, then clears it, and writes the event and the audit record from that read
+with status CLEARED, the only field a clear changes. Each auto-cleared symptom is read before its
+own clear. A storage error in the symptom loop stops it: the clears committed so far get their
+records, the root cause gets its event, which lists only those symptoms, and then the request
+fails.
+
+``FaultManagerNode`` wraps each service and each timer callback where it registers it, with
+``guarded_service`` and ``guarded_timer``. The service wrapper catches the exception, logs it at
+ERROR and answers on a fresh response: ``success=false`` with ``Fault storage unavailable:`` and
+the reason, ``accepted=false`` for ``ReportFault``, an empty list for ``ListFaults``. The timer
+wrapper logs it; the timer keeps running and its next tick runs the job again. So a storage error
+never leaves an executor callback, and the process keeps serving. ``AuditFailClosedError``, thrown
+when ``audit_log.fail_closed`` is set and an audit append fails, passes both wrappers and ends the
+process. The capture pool and the rosbag store thread catch every exception in their own loops.
+
 Fault Aggregation
 ~~~~~~~~~~~~~~~~~
 

@@ -725,7 +725,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::list_faults(bool filter_by_severity
   // Build query
   std::string sql =
       "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, occurrence_count, status, "
-      "reporting_sources, last_passed_ns FROM faults WHERE status = ANY($1) ";
+      "reporting_sources, last_passed_ns, confirmed_at_ns FROM faults WHERE status = ANY($1) ";
   if (filter_by_severity) {
     sql += " AND severity = $2";
   }
@@ -746,6 +746,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::list_faults(bool filter_by_severity
       fault.status = r["status"].as<std::string>();
       fault.reporting_sources = parse_json_array(r["reporting_sources"].as<std::string>());
       fault.last_passed_ns = r["last_passed_ns"].as<int64_t>();
+      fault.confirmed_at_ns = r["confirmed_at_ns"].as<int64_t>();
       result.push_back(fault);
     }
     return result;
@@ -758,7 +759,8 @@ std::optional<fd::FaultRecord> PgFaultStorage::get_fault(const std::string & fau
   return run_in_transaction("get_fault", [&](pqxx::work & tx) -> std::optional<fd::FaultRecord> {
     auto res = execute(tx,
                        "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
-                       "occurrence_count, status, reporting_sources, last_passed_ns FROM faults WHERE fault_code = $1",
+                       "occurrence_count, status, reporting_sources, last_passed_ns, confirmed_at_ns FROM faults "
+                       "WHERE fault_code = $1",
                        fault_code);
     if (res.empty()) {
       return std::nullopt;
@@ -774,6 +776,7 @@ std::optional<fd::FaultRecord> PgFaultStorage::get_fault(const std::string & fau
     fault.status = r["status"].as<std::string>();
     fault.reporting_sources = parse_json_array(r["reporting_sources"].as<std::string>());
     fault.last_passed_ns = r["last_passed_ns"].as<int64_t>();
+    fault.confirmed_at_ns = r["confirmed_at_ns"].as<int64_t>();
     return fault;
   });
 }
@@ -1470,7 +1473,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::get_all_faults() const {
   return run_in_transaction("get_all_faults", [&](pqxx::work & tx) {
     auto res = execute(tx,
                        "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
-                       "occurrence_count, status, reporting_sources, last_passed_ns FROM faults");
+                       "occurrence_count, status, reporting_sources, last_passed_ns, confirmed_at_ns FROM faults");
 
     std::vector<fd::FaultRecord> result;
     for (const auto & r : res) {
@@ -1484,6 +1487,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::get_all_faults() const {
       fault.status = r["status"].as<std::string>();
       fault.reporting_sources = parse_json_array(r["reporting_sources"].as<std::string>());
       fault.last_passed_ns = r["last_passed_ns"].as<int64_t>();
+      fault.confirmed_at_ns = r["confirmed_at_ns"].as<int64_t>();
       result.push_back(fault);
     }
     return result;

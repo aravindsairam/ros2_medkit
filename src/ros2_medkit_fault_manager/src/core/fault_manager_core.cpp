@@ -205,30 +205,47 @@ void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
     connection_lost(e);
     return;
   }
-  if (confirmed.empty()) {
-    return;
+  // Committed: each one is announced in this run, or in a later one when its read fails.
+  for (auto & fault_code : confirmed) {
+    unannounced_confirmations_.emplace_back(std::move(fault_code), wall_now_ns);
   }
-  // Audit every timer-driven PREFAILED->CONFIRMED transition, or the audit log's verify() cannot see it.
-  for (const auto & fault_code : confirmed) {
+  size_t announced = 0;
+  while (!unannounced_confirmations_.empty()) {
     std::optional<fd::FaultRecord> fault;
     try {
-      fault = storage_->get_fault(fault_code);
+      fault = storage_->get_fault(unannounced_confirmations_.front().first);
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       connection_lost(e);
-      return;
+      break;
     }
+    const auto [fault_code, confirmed_at_ns] = std::move(unannounced_confirmations_.front());
+    unannounced_confirmations_.pop_front();
     if (!fault) {
       continue;
     }
-    audit_transition(kTransitionConfirmed, *fault, "auto_confirm_timer", wall_now_ns);
+    // Audit every timer-driven PREFAILED->CONFIRMED transition, or the audit log's verify() cannot see it.
+    // The record is of the confirmation, also when the fault changed before this read.
+    fd::FaultRecord confirmation = *fault;
+    confirmation.status = fd::fault_status::kConfirmed;
+    audit_transition(kTransitionConfirmed, confirmation, "auto_confirm_timer", confirmed_at_ns);
+    // A clear, a heal or a newer confirmation since the commit changes the status or confirmed_at_ns.
+    if (fault->status != fd::fault_status::kConfirmed || fault->confirmed_at_ns != confirmed_at_ns) {
+      logf(log_, LogLevel::kInfo, logger,
+           "Time-based confirmation of '%s' audited, not announced: the fault changed after it was stored",
+           fault_code.c_str());
+      continue;
+    }
     // Same rules as the report path: a symptom muted by a root cause is not announced, and the
     // capture is not gated by muting.
     if (!correlation_ || !correlation_->is_muted(fault_code)) {
       publish_event(fd::fault_event_type::kConfirmed, *fault);
     }
     capture_on_confirm(fault_code);
+    ++announced;
   }
-  logf(log_, LogLevel::kInfo, logger, "Auto-confirmed %zu PREFAILED fault(s) due to time threshold", confirmed.size());
+  if (announced > 0) {
+    logf(log_, LogLevel::kInfo, logger, "Auto-confirmed %zu PREFAILED fault(s) due to time threshold", announced);
+  }
 }
 
 void FaultManagerCore::capture_on_confirm(const std::string & code) {
@@ -481,9 +498,12 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
   };
 
-  // Storage first: a clear that the storage refuses must not change the correlation state.
+  // Storage first: a clear that the storage refuses must not change the correlation state. The fault is read
+  // before the commit: a committed clear never depends on a later read for its event and audit record.
+  std::optional<fd::FaultRecord> fault;
   bool cleared = false;
   try {
+    fault = storage_->get_fault(code);
     cleared = storage_->clear_fault(code);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     connection_lost(e);
@@ -495,10 +515,10 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
   // `skip_correlation_auto_clear` lets the caller opt out of cascade-clearing
   // correlated symptom fault codes. Per-entity DELETE routes set it to true
   // so they cannot reach across entity boundaries via the correlation graph.
-  std::vector<std::string> auto_cleared_codes;
+  std::vector<std::string> symptom_codes;
   if (correlation_ && !skip_correlation_auto_clear) {
     auto clear_result = correlation_->process_clear(code);
-    auto_cleared_codes = clear_result.auto_cleared_codes;
+    symptom_codes = clear_result.auto_cleared_codes;
   }
 
   outcome.success = cleared;
@@ -510,36 +530,39 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
 
   // Evict cooldown tracking for the cleared fault and the auto-cleared symptoms
   last_capture_times_.erase(code);
-  for (const auto & symptom_code : auto_cleared_codes) {
+  for (const auto & symptom_code : symptom_codes) {
     last_capture_times_.erase(symptom_code);
   }
 
-  // Auto-clear correlated symptoms
-  for (const auto & symptom_code : auto_cleared_codes) {
+  // Auto-clear correlated symptoms, each read before its own commit. A storage error stops this loop; the
+  // clears committed so far are announced first.
+  std::vector<std::string> auto_cleared_codes;
+  std::string symptom_error;
+  std::exception_ptr symptom_failure;
+  for (const auto & symptom_code : symptom_codes) {
+    std::optional<fd::FaultRecord> symptom;
     try {
+      if (audit_) {
+        symptom = storage_->get_fault(symptom_code);
+      }
       storage_->clear_fault(symptom_code);
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       connection_lost(e);
-      outcome.message = storage_unavailable(e);
-      return outcome;
+      symptom_error = storage_unavailable(e);
+      break;
+    } catch (const std::exception &) {
+      symptom_failure = std::current_exception();
+      break;
     }
-    if (audit_) {
-      std::optional<fd::FaultRecord> symptom;
-      try {
-        symptom = storage_->get_fault(symptom_code);
-      } catch (const FaultStorage::IgnorableConnectionException & e) {
-        connection_lost(e);
-        outcome.message = storage_unavailable(e);
-        return outcome;
-      }
-      if (symptom) {
-        audit_transition(kTransitionCleared, *symptom, "clear_service", clock_.now_ns());
-      }
+    if (symptom) {
+      symptom->status = fd::fault_status::kCleared;
+      audit_transition(kTransitionCleared, *symptom, "clear_service", clock_.now_ns());
     }
     logf(log_, LogLevel::kDebug, logger, "Auto-cleared symptom: %s (root cause: %s)", symptom_code.c_str(),
          code.c_str());
     // Also cleanup rosbag for auto-cleared faults
     hooks_.on_cleared(symptom_code);
+    auto_cleared_codes.push_back(symptom_code);
   }
 
   outcome.auto_cleared_codes = auto_cleared_codes;
@@ -555,18 +578,18 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
   // Cleanup rosbag for the main fault (auto_cleanup handled inside RosbagCapture)
   hooks_.on_cleared(code);
 
-  // Publish the cleared event - get the cleared fault to include in the event
-  std::optional<fd::FaultRecord> fault;
-  try {
-    fault = storage_->get_fault(code);
-  } catch (const FaultStorage::IgnorableConnectionException & e) {
-    connection_lost(e);
-    outcome.message = storage_unavailable(e);
-    return outcome;
-  }
+  // The clear changes only the status of the record.
   if (fault) {
+    fault->status = fd::fault_status::kCleared;
     publish_event(fd::fault_event_type::kCleared, *fault, auto_cleared_codes);
     audit_transition(kTransitionCleared, *fault, "clear_service", clock_.now_ns());
+  }
+  if (symptom_failure) {
+    std::rethrow_exception(symptom_failure);
+  }
+  if (!symptom_error.empty()) {
+    outcome.success = false;
+    outcome.message = symptom_error;
   }
   return outcome;
 }
@@ -824,17 +847,14 @@ void FaultManagerCore::audit_transition(const char * transition, const fd::Fault
          "Failed to append audit record for '%s' (%s): %s [audit dropped_writes=%" PRIu64 "]", fault.fault_code.c_str(),
          transition, e.what(), dropped);
     if (audit_fail_closed_) {
-      // Explicit fail-FAST: surface the broken audit to the caller so a
-      // compliance-strict deployment learns the chain is now incomplete and an
-      // operator must act. Rethrowing propagates that signal ONLY - the fault-
-      // state change already committed (see above) and is NOT rolled back; this
-      // is not atomicity.
+      // Fail-fast: the node's entry points let this type through, so the process ends. The
+      // fault-state change already committed and is not rolled back.
       logf(log_, LogLevel::kFatal, config_.logger_name,
            "audit_log.fail_closed is set: audit append failed for '%s' (%s); the audit chain is now "
            "incomplete and requires operator action. The already-committed fault-state change is NOT "
            "rolled back (the fault store is a separate database).",
            fault.fault_code.c_str(), transition);
-      throw;
+      throw AuditFailClosedError(e.what());
     }
   }
 }

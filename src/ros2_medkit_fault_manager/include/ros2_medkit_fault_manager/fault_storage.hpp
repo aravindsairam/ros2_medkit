@@ -104,6 +104,7 @@ struct FaultState {
   int32_t debounce_counter{0};  ///< FAILED decrements (-1), PASSED increments (+1)
   int64_t last_failed_ns{0};    ///< Wall-clock ns of last FAILED event (0 = never)
   int64_t last_passed_ns{0};    ///< Wall-clock ns of last PASSED event (0 = never)
+  int64_t confirmed_at_ns{0};   ///< Wall-clock ns of the last transition into CONFIRMED (0 = never)
 
   /// Convert to the neutral record.
   fd::FaultRecord to_record() const;
@@ -195,6 +196,9 @@ struct RosbagFileInfo {
 };
 
 /// Abstract interface for fault storage backends
+///
+/// A read that fails throws. An empty result, a nullopt, false or 0 from a read always means the
+/// storage holds nothing that matches, never that the read failed.
 class FaultStorage {
  public:
   /// Thrown by a backend that cannot reach its database server. The node keeps running and answers with an error.
@@ -210,7 +214,7 @@ class FaultStorage {
       return message.c_str();
     }
 
-    virtual ~IgnorableConnectionException() = default;
+    ~IgnorableConnectionException() override = default;
   };
 
   virtual ~FaultStorage() = default;
@@ -245,7 +249,7 @@ class FaultStorage {
 
   /// Get a single fault by fault_code
   /// @param fault_code The fault code to look up
-  /// @return The fault if found, nullopt otherwise
+  /// @return The fault, or nullopt when the storage holds no fault with this code
   virtual std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const = 0;
 
   /// Clear a fault by fault_code (manual acknowledgment). Drops the fault's per-topic snapshots;
@@ -350,8 +354,8 @@ class FaultStorage {
 
   /// Get the freeze-frame captured for a fault, if any.
   /// @param fault_code The fault code to look up
-  /// @return The freeze-frame if one was captured, nullopt otherwise (including fault
-  ///         codes with no capture configured, which never get a row)
+  /// @return The freeze-frame, or nullopt when none was captured (including fault codes
+  ///         with no capture configured, which never get a row)
   virtual std::optional<FreezeFrameData> get_freeze_frame(const std::string & fault_code) const = 0;
 
   /// Set the maximum number of near-miss entries retained per fault code.
@@ -403,7 +407,7 @@ class FaultStorage {
   /// inspect. Implementations must order deterministically - an unordered pick
   /// serves an arbitrary recording, which no test catches reliably.
   /// @param fault_code The fault code to get rosbag for
-  /// @return Rosbag file info if exists, nullopt otherwise
+  /// @return Rosbag file info, or nullopt when the fault has no recording
   virtual std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const = 0;
 
   /// Every recording of a fault, newest first.
@@ -544,6 +548,12 @@ class InMemoryFaultStorage : public FaultStorage {
  private:
   /// Update fault status based on debounce counter and given config
   void update_status(FaultState & state, const DebounceConfig & config);
+
+  /// Apply one report to the stored @p state, whose status was @p status_before. Returns whether
+  /// it is a new occurrence. The caller restores @p state when this throws.
+  bool update_fault_state(FaultState & state, const std::string & status_before, bool is_failed, uint8_t severity,
+                          const std::string & description, const std::string & source_id, int64_t timestamp_ns,
+                          const DebounceConfig & config);
 
   /// Append one entry to the near-miss series for @p state and evict the oldest entries beyond
   /// max_near_misses_per_fault_. Caller holds mutex_ and has already applied the report to @p state.

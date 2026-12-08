@@ -47,6 +47,38 @@ Storage
        (``PGHOST``, ``PGPORT``, ``PGDATABASE``, ``PGUSER``, ``PGPASSWORD``) and ``~/.pgpass``.
        Keep the password out of this parameter: any process on the ROS graph can read parameters.
 
+Storage Errors
+~~~~~~~~~~~~~~
+
+A request that the storage refuses fails alone, and the node keeps running. Examples: another
+process holds the SQLite database longer than the 5 s busy timeout, a read fails, or PostgreSQL
+rejects a statement. Every write is one transaction: a refused write changes nothing.
+
+- A service that has an error field answers ``success=false`` and ``Fault storage unavailable:``
+  with the reason. A read that fails is answered this way too, never as "not found" or as an
+  empty result. ``ReportFault`` answers ``accepted=false``, and the fault reporter does not send
+  that report again.
+- ``ListFaults`` has no error field and answers with an empty list, so its client cannot tell a
+  refused request from an empty store.
+- ``ClearFault`` reads the fault before it clears it, so a failed read clears nothing. When a
+  correlated symptom cannot be cleared, the root cause stays cleared, with its event and audit
+  record, and ``ClearFault`` answers ``success=false`` with the error. The event lists only the
+  symptoms that were cleared.
+- The time-based confirmation timer logs the failure and keeps running. A fault that it could not
+  confirm stays ``PREFAILED``, and the next pass, one second later, tries again. A confirmation it
+  stored but could not read back gets its audit record, with status ``CONFIRMED`` and the time it
+  was stored, in a later pass of the same run. The event and the capture follow only if that
+  confirmation still holds: the fault was not cleared, healed or confirmed again in between. A
+  restart in between loses the pending confirmations: the faults stay ``CONFIRMED``, with no
+  audit record, event or capture for that confirmation.
+- The node logs each failure with its reason.
+- At startup the node stops with exit code 1 when it cannot open its storage: the SQLite file or
+  its schema cannot be created, ``database_url`` is not a valid connection string, the PostgreSQL
+  server refuses the schema, or the audit log cannot be opened or its chain head cannot be read. A
+  PostgreSQL server that cannot be reached does not stop it: the node starts without storage, see
+  `PostgreSQL Storage`_.
+- With ``audit_log.fail_closed`` set, a failed audit append still ends the process.
+
 PostgreSQL Storage
 ~~~~~~~~~~~~~~~~~~
 

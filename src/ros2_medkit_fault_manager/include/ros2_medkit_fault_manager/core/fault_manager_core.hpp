@@ -18,10 +18,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -99,8 +101,15 @@ inline constexpr size_t kMaxFaultCodeLength = 256;
 /// Empty when @p fault_code is well formed, else the reason it is not.
 std::string validate_fault_code(const std::string & fault_code);
 
-/// Response text for a request the fault storage server could not serve.
+/// Response text for a request the fault storage could not serve.
 std::string storage_unavailable(const std::exception & e);
+
+/// Thrown by an audit append that fails while audit_log.fail_closed is set. The node's entry points
+/// let it through, so it ends the process.
+class AuditFailClosedError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
 struct ReportOutcome {
   bool accepted{false};
@@ -199,11 +208,11 @@ class FaultManagerCore {
   ClearOutcome clear(const std::string & code, bool skip_correlation_auto_clear);
   ListOutcome list(const ListQuery & query);
   FaultDetail get(const std::string & code);
-  /// Throws FaultStorage::IgnorableConnectionException when the storage is unreachable.
+  /// Throws when the storage fails the read; FaultStorage::IgnorableConnectionException when it is unreachable.
   std::vector<fd::FaultRecord> list_for_entity(const std::string & entity_id);
 
   /// Appends one audit event. No-op when the log is off, or when only confirmations are logged and
-  /// this is not one. Throws when audit_log.fail_closed is set and the append fails.
+  /// this is not one. Throws AuditFailClosedError when audit_log.fail_closed is set and the append fails.
   void record_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
                          int64_t occurred_at_ns);
 
@@ -299,6 +308,9 @@ class FaultManagerCore {
   std::atomic<uint64_t> cleanup_runs_{0};
   /// Recapture cooldown starts, per fault code. Empty when the cooldown is off.
   std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_capture_times_;
+  /// Time-based confirmations the storage committed whose fault could not be read back yet: the code and
+  /// the commit time. Each auto-confirm run announces them first, oldest first.
+  std::deque<std::pair<std::string, int64_t>> unannounced_confirmations_;
   std::atomic<uint64_t> audit_dropped_writes_{0};
   std::atomic<bool> audit_healthy_{true};
 };

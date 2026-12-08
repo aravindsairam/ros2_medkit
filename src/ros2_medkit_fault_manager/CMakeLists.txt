@@ -312,6 +312,27 @@ endif()
   medkit_add_launch_test(test_stop_during_startup test/integration/test_stop_during_startup.test.py TIMEOUT 120
     LABELS "integration")
 
+  # A schema setup that fails part way exits 1 and leaves the database as it was.
+  medkit_add_launch_test(test_schema_setup_failed test/integration/test_schema_setup_failed.test.py TIMEOUT 120
+    LABELS "integration")
+
+  # A write the SQLite storage refuses fails that request or timer pass; the node keeps running.
+  # Each refusal waits out the 5 s busy timeout, hence the timeout.
+  medkit_add_launch_test(test_storage_write_refused test/integration/test_storage_write_refused.test.py
+    TIMEOUT 120 LABELS "integration")
+
+  # A read that fails at sqlite3_step answers a storage failure, never "not found".
+  medkit_add_launch_test(test_storage_read_failed test/integration/test_storage_read_failed.test.py
+    TIMEOUT 60 LABELS "integration")
+
+  # A read of the audit log that fails at sqlite3_step stops the start, never resumes from genesis.
+  medkit_add_launch_test(test_audit_log_read_failed test/integration/test_audit_log_read_failed.test.py
+    TIMEOUT 120 LABELS "integration")
+
+  # A committed clear gets its audit record and event; a clear whose read failed commits nothing.
+  medkit_add_launch_test(test_clear_storage_failed test/integration/test_clear_storage_failed.test.py
+    TIMEOUT 120 LABELS "integration")
+
   # The only suite running above max_bags_per_fault=1: drives confirm / clear /
   # confirm on one code and asserts both recordings survive and stay separately
   # addressable. Six occurrences plus their post-roll windows, hence the timeout.
